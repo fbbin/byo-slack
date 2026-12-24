@@ -1,0 +1,111 @@
+{
+  "manifestVersion": 2,
+  "id": "byo-slack",
+  "name": "Bring Your Own Slack",
+  "version": "1.0.0",
+  "description": "Connect the Slack app you already have to your Orca bots. No new app, no public webhook, and replies go back to the same thread.",
+  "author": { "name": "fbbin", "url": "https://github.com/fbbin" },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Bring Your Own Slack: a message in a chat thread, and an Orca bot replying in the same thread"
+  },
+  "contributes": {
+    "panels": [
+      {
+        "id": "byo-slack",
+        "title": "Bring Your Own Slack",
+        "icon": "plug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [{ "on": "workspace.changed" }],
+    "statusBarItems": [
+      {
+        "id": "status",
+        "icon": "link",
+        "tooltip": "Bring Your Own Slack"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Connect to Slack",
+        "description": "Turn off anything else that uses this Slack app over Socket Mode first: Slack splits events between open connections.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "botName",
+        "title": "Bot to wake (required)",
+        "description": "Name of the Orca bot that gets your Slack messages, as `orca bot list` shows it. While this is empty, messages are kept but not delivered.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "my-bot"
+      },
+      {
+        "key": "ownerId",
+        "title": "Your Slack member ID",
+        "description": "Only this person can wake the bot. In Slack: your profile → ⋯ → Copy member ID. Required unless you save a User token, which already identifies you.",
+        "type": "string",
+        "default": "",
+        "maxLength": 32,
+        "placeholder": "U0123456789"
+      },
+      {
+        "key": "dryRun",
+        "title": "Dry run",
+        "description": "Log what would be sent instead of posting to Slack. Incoming messages still wake the bot.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "replyAsMe",
+        "title": "Handle DMs sent to me, and reply as me",
+        "description": "Lets the bot read matching direct messages other people send you and answer them under your own name. Needs a User token. While this is off, those messages are ignored.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "linkHosts",
+        "title": "Which DMs from other people to forward",
+        "description": "Used only with the setting above. Domains, one per line: a DM is forwarded when it has a link to one of them or a subdomain. Empty forwards none; * forwards all.",
+        "type": "string",
+        "multiline": true,
+        "default": "",
+        "placeholder": "github.com"
+      },
+      {
+        "key": "autoReply",
+        "title": "Auto-reply to other people",
+        "description": "Posted once, as the Slack app, when someone other than you messages or mentions it. Their message never reaches the bot. Empty sends nothing.",
+        "type": "string",
+        "default": "",
+        "maxLength": 1000
+      },
+      {
+        "key": "maxReplies",
+        "title": "Replies allowed per message",
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 20
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "terminal:send" },
+    { "kind": "notifications:show" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" }
+  ]
+}
