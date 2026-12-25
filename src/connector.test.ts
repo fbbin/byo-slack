@@ -57,6 +57,9 @@ async function setup(over: Partial<Options> = {}, settings: Record<string, any> 
     deliverBackoffMs: 30,
     deliverTimeoutMs: 3000,
     searchGapMs: 10,
+    recoverMs: 50,
+    configRetryMs: 20,
+    maxConfigRetryMs: 80,
     ...over
   }
   const open = new Set<string>()
@@ -177,6 +180,21 @@ test('filtering: hosts, own and bot messages, edits', () => {
       for (const subtype of ['bot_message', 'message_deleted', 'channel_join']) assert.equal(kind(make({ user, subtype })), null)
       assert.equal(kind(make({ user, subtype: 'message_changed', message: { user, ts: '1.5', text: 'x' } })), null)
     }
+  }
+  // a thread reply that was also sent to the channel is an ordinary reply; who may be handled does not change
+  const broadcast = { subtype: 'thread_broadcast', ts: '1.5', thread_ts: '1.0', root: { user: 'UOWNER', ts: '1.0', text: 'root' } }
+  assert.deepEqual(classify(dm('x', broadcast).payload, id), { kind: 'dm', channel: 'DPEER', ts: '1.5', threadTs: '1.0', user: 'UPEER', text: 'x' })
+  const editedBroadcast = dm('', { subtype: 'message_changed', user: undefined, message: { ...broadcast, user: 'UPEER', text: 'new' } })
+  assert.deepEqual(classify(editedBroadcast.payload, id), { kind: 'dm', channel: 'DPEER', ts: '1.5', threadTs: '1.0', user: 'UPEER', text: 'new' })
+  assert.equal(kind(dm('x', { ...broadcast, channel: 'DBOT', user: 'UOWNER' })), 'owner')
+  assert.equal(kind(dm('x', broadcast, [{ is_bot: true }])), 'other')
+  assert.equal(kind(mention(broadcast)), 'mention')
+  assert.equal(kind(mention({ ...broadcast, user: 'UPEER' })), 'other')
+  assert.equal(kind(dm('x', { ...broadcast, user: 'UOWNER' })), null)
+  assert.equal(kind(dm('x', { ...broadcast, bot_id: 'B1' })), null)
+  for (const subtype of ['file_share', 'bot_message', 'me_message']) {
+    assert.equal(kind(dm('x', { subtype })), null)
+    assert.equal(kind(dm('', { subtype: 'message_changed', message: { user: 'UPEER', ts: '1.5', text: 'x', subtype } })), null)
   }
   assert.equal(kind(mention({ edited: { user: 'UOWNER', ts: '2.0' } })), null)
   assert.equal(kind(mention({ channel: 'DPEER' })), null) // in DMs message.im is the source
@@ -507,15 +525,19 @@ test('catch-up: retries after a rate limit, pages, dedupes with live events, inc
       response_metadata: { next_cursor: 'c1' }
     }
   }
-  env.slack.handlers['conversations.history'] = () => ({ messages: [{ user: 'UOWNER', ts: `${now - 20}.000001`, text: 'are you there' }, { user: 'UBOT', bot_id: 'B', ts: `${now - 19}.000001`, text: 'yes' }] })
+  const ownBroadcast = { subtype: 'thread_broadcast', ts: `${now - 15}.000001`, thread_ts: '6.6' }
+  env.slack.handlers['conversations.history'] = () => ({ messages: [{ user: 'UOWNER', ts: `${now - 20}.000001`, text: 'are you there' }, { ...ownBroadcast, user: 'UOWNER', text: 'still there' }, { user: 'UOWNER', ts: `${now - 14}.000001`, text: 'file', subtype: 'file_share' }, { user: 'UBOT', bot_id: 'B', ts: `${now - 19}.000001`, text: 'yes' }] })
   const worker = await env.boot()
-  ;(await env.connected()).send(dm(`<${MR}>`, { ts: `${now - 10}.000001` }))
+  ;(await env.connected()).send(dm(`<${MR}>`, { ts: `${now - 10}.000001`, subtype: 'thread_broadcast', thread_ts: '5.5' }))
   await until('catch-up finished', () => worker.logs.includes('Catch-up finished'))
+  env.slack.conns[0].send(dm('still there', { ...ownBroadcast, channel: 'DBOT', user: 'UOWNER' })) // fetched already, now also live
+  await until('acked', () => env.slack.conns[0].acks.length === 2)
   await until('all delivered', () => !env.state().queue.length)
-  assert.equal(env.bodies().length, 3) // now-10 (live and search merged), now-30 and the owner's; nothing older than the floor
+  assert.equal(env.bodies().length, 4) // now-10 (live and search merged), now-30 and two from the owner, one of them a broadcast; nothing older than the floor
   assert.equal(env.slack.of('assistant.search.context').length, 4)
   assert.ok(env.slack.of('assistant.search.context').every((c) => c.token === TOKENS.userToken))
   assert.ok(Object.values<any>(env.state().events).some((e) => e.threadTs === '5.5'))
+  assert.ok(Object.values<any>(env.state().events).some((e) => e.kind === 'owner' && e.threadTs === '6.6'))
 })
 
 test('does not connect until turned on, and starts from that moment', async () => {
@@ -534,13 +556,15 @@ test('does not connect until turned on, and starts from that moment', async () =
   assert.equal(env.slack.conns.length, 1)
 })
 
-test('notifies about rejected tokens and failed connections, rate-limited and without tokens', async () => {
+test('notifies once about a rejected token and once about a failed connection, without tokens', async () => {
   const env = await setup({ notifyAfterFailures: 3, authRetryMs: 10 })
   env.slack.handlers['apps.connections.open'] = () => ({ ok: false, error: 'invalid_auth' })
   const worker = await env.boot()
   await until('several failures', () => env.slack.of('apps.connections.open').length >= 6)
+  assert.equal(env.host.callsOf('notifications.show').length, 1) // not a second one about the network
+  env.slack.handlers['apps.connections.open'] = () => ({ ok: false, error: 'internal_error' })
+  await until('a different fault', () => env.host.callsOf('notifications.show').length === 2)
   const shown = env.host.callsOf('notifications.show') as { body: string }[]
-  assert.equal(shown.length, 2)
   assert.match(shown[0].body, /App token rejected \(invalid_auth\)/)
   assert.match(shown[1].body, /Cannot reach Slack/)
   const status = await worker.request('status.get')
@@ -558,7 +582,7 @@ test('warns about other connections of the same app', async () => {
 })
 
 const bars = (env: Env) => env.host.callsOf('statusBar.update') as { id: string; icon: string; tone: string; tooltip: string }[]
-const bar = (icon: string, tone: string, tooltip: string) => ({ id: 'status', icon, tone, tooltip })
+const bar = (icon: string, tone: string, tooltip: string) => ({ id: 'status', icon, tone, tooltip: icon === 'pause' ? tooltip : `${tooltip} (click to reconnect)` })
 const RUNNING = bar('link', 'success', 'Slack: connected')
 const CONNECTING = bar('more', 'warning', 'Slack: connecting')
 const OFF = bar('pause', 'neutral', 'Slack: off')
@@ -791,4 +815,318 @@ test('a second copy does not start or touch the first one\'s reply channel', asy
 test('the scripts shipped with the plugin are where the worker looks', () => {
   assert.ok(existsSync(join(DEFAULTS.bin, 'wake.sh')))
   assert.equal(spawnSync('/bin/sh', ['-n', join(DEFAULTS.bin, 'wake.sh')]).status, 0)
+})
+
+// ---------- Retries, notifications and reconnecting ----------
+const HOUR_AGO = () => Date.now() - 3600_000
+const seed = (env: Env, state: object = {}) => {
+  mkdirSync(env.dir, { recursive: true })
+  writeFileSync(join(env.dir, 'state.json'), JSON.stringify({ enabled: true, floor: HOUR_AGO(), asMe: true, asMeFloor: HOUR_AGO(), ...state }))
+}
+const shownBodies = (env: Env) => (env.host.callsOf('notifications.show') as { body: string }[]).map((x) => x.body)
+const floors = (env: Env) => [env.state().enabled, env.state().floor, env.state().asMe, env.state().asMeFloor]
+/** Makes reading secrets fail until fixed. */
+function breakSecrets(env: Env) {
+  let broken = true
+  let calls = 0
+  env.host.respond('secrets.get', ({ key }: { key: string }) => {
+    calls++
+    if (broken) throw hostError('action_failed', 'failed to decrypt secretsecret')
+    return { value: (TOKENS as Record<string, string>)[key] ?? null }
+  })
+  return { fix: () => (broken = false), break: () => (broken = true), calls: () => calls }
+}
+
+test('unreadable tokens: keeps retrying, notifies once, leaves on/off and the catch-up start alone, then catches up and says so', async () => {
+  const env = await setup({}, { dryRun: false })
+  seed(env)
+  const before = floors(env)
+  const secrets = breakSecrets(env)
+  const worker = await env.boot()
+  await until('several tries', () => secrets.calls() >= 5)
+  assert.equal(shownBodies(env).length, 1)
+  assert.match(shownBodies(env)[0], /Could not read the saved tokens \(action_failed\)[^]*restart Orca/)
+  assert.deepEqual(bars(env).at(-1), bar('bug', 'danger', 'Slack: error. Could not read the saved tokens (action_failed); retrying'))
+  assert.deepEqual((await worker.request('status.get')).problems, ['Could not read the saved tokens (action_failed); retrying']) // not "Missing"
+  assert.deepEqual(floors(env), before)
+  assert.equal(env.slack.calls.length, 0)
+  await worker.deactivate()
+  const stoppedAt = secrets.calls()
+  await pause(150)
+  assert.equal(secrets.calls(), stoppedAt) // no retries after stopping
+
+  env.slack.handlers['conversations.history'] = () => ({ messages: [{ user: 'UOWNER', ts: `${Math.floor(Date.now() / 1000) - 60}.000001`, text: 'sent meanwhile' }] })
+  const again = await env.boot()
+  await until('retrying after the restart', () => secrets.calls() >= stoppedAt + 3)
+  assert.equal(shownBodies(env).length, 1) // the same fault, so not repeated
+  secrets.fix()
+  await until('recovered', () => shownBodies(env).length === 2)
+  assert.match(shownBodies(env)[1], /Connected to Slack again/)
+  await until('caught up', () => env.bodies().length === 1)
+  assert.match(env.bodies()[0], /sent meanwhile/)
+  assert.deepEqual(floors(env), before)
+  const after = secrets.calls()
+  await pause(150)
+  assert.equal(secrets.calls(), after) // no retries after it worked
+  assert.equal(env.slack.conns.length, 1)
+
+  secrets.break() // failing again later is a new fault
+  await again.request('tokens.changed')
+  assert.equal(shownBodies(env).length, 3)
+  assert.ok(!/secretsecret/.test(JSON.stringify([worker.logs, again.logs, worker.posts, again.posts, shownBodies(env), bars(env)])))
+})
+
+test('retries back off up to a maximum; a settings change retries at once and drops the pending retry', async () => {
+  const env = await setup({ configRetryMs: 60_000, maxConfigRetryMs: 100_000 })
+  seed(env)
+  const secrets = breakSecrets(env)
+  const worker = await env.boot()
+  await until('first failure', () => worker.logs.some((l) => l.includes('retrying in 60 s, attempt 1')))
+  secrets.fix()
+  await env.orca.settings.set('maxReplies', 5) // even one that has nothing to do with connecting
+  await env.connected()
+  await pause(100)
+  assert.equal(env.slack.conns.length, 1)
+  assert.equal(secrets.calls(), 4)
+
+  const other = await setup({ configRetryMs: 20, maxConfigRetryMs: 50 })
+  seed(other)
+  breakSecrets(other)
+  const delays: number[] = []
+  const real = globalThis.setTimeout
+  globalThis.setTimeout = ((fn: any, ms: any, ...rest: any[]) => (delays.push(ms), real(fn, ms, ...rest))) as any
+  try {
+    const w = await other.boot()
+    await until('four tries', () => w.logs.filter((l) => l.includes('Could not read the saved tokens')).length >= 4)
+  } finally {
+    globalThis.setTimeout = real
+  }
+  assert.deepEqual(delays.filter((ms) => [20, 40, 50, 80, 160].includes(ms)).slice(0, 4), [20, 40, 50, 50])
+})
+
+test('unreadable settings are retried too, without asking for a bot name; silent while off', async () => {
+  const env = await setup()
+  const item = { id: 'ab'.repeat(8), kind: 'owner', channel: 'DBOT', ts: '1.0', threadTs: '1.0', user: 'UOWNER', text: 'waiting', links: ['*'], edited: false, attempts: 0, nextAt: 0 }
+  seed(env, { queue: [item] })
+  const before = floors(env)
+  let broken = true
+  env.host.respond('settings.get', () => {
+    if (broken) throw hostError('unavailable')
+    return { settings: { enabled: true, botName: 'helper', replyAsMe: true, linkHosts: HOSTS } }
+  })
+  await env.boot()
+  await until('notified', () => shownBodies(env).length >= 1)
+  await pause(100)
+  assert.equal(shownBodies(env).length, 1)
+  assert.match(shownBodies(env)[0], /Could not read the settings \(unavailable\)/)
+  assert.deepEqual(floors(env), before)
+  broken = false
+  await env.connected()
+  await until('the waiting message is delivered', () => env.bodies().length === 1)
+  assert.deepEqual(floors(env), before)
+
+  const off = await setup({}, { enabled: false })
+  const secrets = breakSecrets(off)
+  await off.boot()
+  await until('several tries', () => secrets.calls() >= 3)
+  assert.deepEqual(shownBodies(off), [])
+})
+
+test('a missing token is notified once, and once more when it works again', async () => {
+  const env = await setup()
+  const worker = await env.boot()
+  await env.connected()
+  await env.orca.secrets.delete('appToken')
+  for (let i = 0; i < 3; i++) await worker.request('tokens.changed')
+  assert.equal(shownBodies(env).length, 1)
+  assert.match(shownBodies(env)[0], /Missing: App token/)
+  await env.orca.secrets.set('appToken', TOKENS.appToken)
+  await worker.request('tokens.changed')
+  await until('recovered', () => shownBodies(env).length === 2)
+  assert.match(shownBodies(env)[1], /Connected to Slack again/)
+})
+
+test('Slack out of reach: one notification per fault, one when it has been back for a while, none in between', async () => {
+  const env = await setup({ notifyAfterFailures: 3, recoverMs: 200 })
+  const { 'apps.connections.open': real } = env.slack.handlers
+  const down = () => (env.slack.handlers['apps.connections.open'] = () => ({ ok: false, error: 'internal_error' }))
+  down()
+  await env.boot()
+  await until('several failures', () => env.slack.of('apps.connections.open').length >= 6)
+  assert.equal(shownBodies(env).length, 1)
+  env.slack.handlers['apps.connections.open'] = real
+  const conn = await env.connected()
+  down()
+  conn.drop() // gone again too soon to count as recovered
+  const tried = env.slack.of('apps.connections.open').length
+  await until('more failures', () => env.slack.of('apps.connections.open').length >= tried + 5)
+  assert.equal(shownBodies(env).length, 1)
+  env.slack.handlers['apps.connections.open'] = real
+  await until('recovered', () => shownBodies(env).length === 2)
+  assert.match(shownBodies(env)[1], /Connected to Slack again/)
+  await pause(300)
+  assert.equal(shownBodies(env).length, 2)
+})
+
+test('a notification that was not shown does not count and is tried again', async () => {
+  const env = await setup()
+  seed(env)
+  let delivered = false
+  env.host.respond('notifications.show', () => ({ delivered }))
+  breakSecrets(env)
+  const worker = await env.boot()
+  await until('tried twice', () => shownBodies(env).length >= 2)
+  assert.ok(worker.logs.includes('Notification was not shown'))
+  delivered = true
+  const n = shownBodies(env).length
+  await until('shown', () => shownBodies(env).length > n)
+  const settled = shownBodies(env).length
+  await pause(250)
+  assert.equal(shownBodies(env).length, settled)
+})
+
+test('clicking to reconnect: many clicks run once, never two connections, nothing forwarded twice, the result is shown', async () => {
+  assert.equal(MANIFEST.contributes.statusBarItems[0].command, MANIFEST.contributes.commands[0].id)
+  const env = await setup({}, { dryRun: false })
+  seed(env)
+  const worker = await env.boot()
+  const one = await env.connected()
+  const linked = dm(MR)
+  const own = ownerDm('hello')
+  one.send(linked)
+  one.send(own)
+  await until('both delivered', () => env.bodies().length === 2 && !env.state().queue.length)
+  const before = floors(env)
+  const missed = { user: 'UOWNER', ts: `${Math.floor(Date.now() / 1000) - 60}.000001`, text: 'missed' }
+  const sweeps = () => worker.logs.filter((l) => l === 'Catch-up finished').length
+  await until('first catch-up', () => sweeps() === 1)
+  env.slack.handlers['conversations.history'] = () => ({ messages: [own.payload.event, missed] })
+  let most = 0
+  const watch = setInterval(() => (most = Math.max(most, env.slack.conns.filter((c) => !c.closed).length)), 1)
+  cleanup.push(() => clearInterval(watch))
+
+  await Promise.all([1, 2, 3, 4].map(() => worker.command('reconnect')))
+  const two = await env.connected(2)
+  await until('result', () => shownBodies(env).length === 1)
+  assert.match(shownBodies(env)[0], /Reconnected to Slack/)
+  await until('second catch-up', () => sweeps() === 2)
+  two.send(linked)
+  two.send(own)
+  await until('acked', () => two.acks.length === 2)
+  await until('only the missed one is new', () => env.bodies().length === 3)
+  await pause(250)
+  assert.equal(env.bodies().length, 3)
+  assert.equal(env.slack.conns.length, 2)
+  assert.equal(most, 1)
+  assert.ok(one.closed)
+  assert.equal(shownBodies(env).length, 1)
+  assert.deepEqual(floors(env), before)
+
+  await worker.command('reconnect') // works again once the result was shown
+  await env.connected(3)
+  await until('second result', () => shownBodies(env).length === 2)
+})
+
+test('clicking to reconnect reads settings and tokens again', async () => {
+  const env = await setup({}, { replyAsMe: false })
+  const worker = await env.boot()
+  await env.connected()
+  const TOKEN = 'xapp-replacement'
+  env.host.respond('secrets.get', ({ key }: { key: string }) => ({ value: { ...TOKENS, appToken: TOKEN }[key as 'appToken'] ?? null }))
+  await worker.command('reconnect')
+  await env.connected(2)
+  assert.equal(env.slack.of('apps.connections.open').at(-1)!.token, TOKEN)
+})
+
+test('a failed click shows the reason and what to do, even for a fault that was already notified', async () => {
+  const env = await setup({ configRetryMs: 60_000, maxConfigRetryMs: 60_000, notifyAfterFailures: 100 })
+  seed(env)
+  const secrets = breakSecrets(env)
+  const worker = await env.boot()
+  await until('notified', () => shownBodies(env).length === 1)
+  await worker.command('reconnect')
+  await until('result of the click', () => shownBodies(env).length === 2)
+  assert.match(shownBodies(env)[1], /Could not read the saved tokens \(action_failed\)[^]*restart Orca/)
+
+  env.slack.handlers['apps.connections.open'] = () => ({ ok: false, error: 'internal_error' })
+  secrets.fix()
+  await worker.command('reconnect')
+  await until('out of reach', () => shownBodies(env).length === 3)
+  assert.match(shownBodies(env)[2], /Cannot reach Slack \(apps\.connections\.open: internal_error\)[^]*Check your network/)
+  await pause(150)
+  assert.equal(shownBodies(env).length, 3)
+
+  env.host.respond('secrets.get', () => ({ value: null }))
+  await worker.command('reconnect')
+  await until('missing tokens', () => shownBodies(env).length === 4)
+  assert.match(shownBodies(env)[3], /Missing: App token, Bot token[^]*plugin panel/)
+  assert.equal(env.slack.conns.length, 0)
+})
+
+test('a click with no outcome in time says so and can be repeated', async () => {
+  const env = await setup({ manualMs: 100, socket: { ...DEFAULTS.socket, helloTimeoutMs: 60_000 } })
+  const worker = await env.boot()
+  await env.connected()
+  env.slack.hello = false
+  await worker.command('reconnect')
+  await until('timeout', () => shownBodies(env).length === 1)
+  assert.match(shownBodies(env)[0], /Still not connected to Slack/)
+  env.slack.hello = true
+  await worker.command('reconnect')
+  await until('connected', () => /Reconnected to Slack/.test(shownBodies(env).at(-1)!))
+})
+
+test('a click while Connect to Slack is off only says where to turn it on', async () => {
+  const env = await setup({}, { enabled: false })
+  const worker = await env.boot()
+  await worker.command('reconnect')
+  await until('hint', () => shownBodies(env).length === 1)
+  assert.match(shownBodies(env)[0], /is off[^]*Settings → Plugins → Bring Your Own Slack/)
+  await pause(100)
+  assert.equal(shownBodies(env).length, 1)
+  assert.equal(env.slack.conns.length, 0)
+  assert.equal(env.slack.of('apps.connections.open').length, 0)
+  assert.equal(env.host.callsOf('settings.set').length, 0)
+})
+
+test('a reply sent while reconnecting waits for the tokens', async () => {
+  const env = await setup({}, { dryRun: false })
+  const worker = await env.boot()
+  const conn = await env.connected()
+  conn.send(dm(MR))
+  const id = await until('registered', () => existsSync(join(env.dir, 'state.json')) && eventIds(env)[0])
+  await until('delivered', () => !env.state().queue.length)
+  env.host.respond('secrets.get', async ({ key }: { key: string }) => {
+    await pause(100)
+    return { value: (TOKENS as Record<string, string>)[key] ?? null }
+  })
+  await worker.command('reconnect')
+  assert.deepEqual(await rawReply(env, JSON.stringify({ event: id, text: 'ok' })), { ok: true, message: 'Posted. Replies left: 2' })
+})
+
+test('state from 1.0.0 is kept: queue, dedupe, reply targets, on/off and the catch-up start', async () => {
+  const env = await setup({}, { dryRun: false })
+  const event = dm(MR)
+  const { ts, channel } = event.payload.event
+  const id = 'cd'.repeat(8)
+  const item = { id, kind: 'owner', channel: 'DBOT', ts: '1.0', threadTs: '1.0', user: 'UOWNER', text: 'queued before the update', links: ['*'], edited: false, attempts: 0, nextAt: 0 }
+  const old = {
+    enabled: true, floor: HOUR_AGO(), asMe: true, asMeFloor: HOUR_AGO(),
+    seen: { [`${channel}:${ts}:${MR}`]: Date.now() }, queue: [item],
+    events: { [id]: { kind: 'owner', channel: 'DBOT', threadTs: '1.0', left: 2, at: Date.now() } }, notified: { connect: 1 }
+  }
+  mkdirSync(env.dir, { recursive: true })
+  writeFileSync(join(env.dir, 'state.json'), JSON.stringify(old))
+  await env.boot()
+  const conn = await env.connected()
+  conn.send(event)
+  await until('delivered', () => conn.acks.length === 1 && env.bodies().length === 1 && !env.state().queue.length)
+  await pause(100)
+  assert.equal(env.bodies().length, 1)
+  assert.match(env.bodies()[0], /queued before the update/)
+  const { queue: _q, faults, ...now } = env.state()
+  const { queue: _o, ...was } = old
+  assert.deepEqual(now, was)
+  assert.deepEqual(faults, [])
+  assert.equal((await runReply(env, [id], 'ok')).code, 0)
 })

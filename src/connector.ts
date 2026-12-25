@@ -6,13 +6,14 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Tone } from 'orca'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { classify, matchLinks, parseHosts, renderBody, type Identity, type Incoming } from './events'
+import { classify, matchLinks, parseHosts, plain, renderBody, type Identity, type Incoming } from './events'
 import { TOKENS, validToken, type Status, type TokenKind } from './protocol'
 import { callSlack, safeError, SlackError, SocketMode, type SocketTimings } from './slack'
 import { Store, type QueueItem } from './store'
 
 const MAX_TEXT = 11_900 // chat.postMessage caps markdown_text at 12000; leave room for the prefix
 const NAME = 'Bring Your Own Slack'
+const CLICK = ' (click to reconnect)'
 const LOOKBACK_MS = 2 * 86_400_000
 
 export const DEFAULTS = {
@@ -41,7 +42,14 @@ export const DEFAULTS = {
   /** Catch up after a gap longer than this. */
   gapMs: 60_000,
   /** Slack rate-limits a second search made right after the first. */
-  searchGapMs: 60_000
+  searchGapMs: 60_000,
+  /** Retry reading the settings or tokens after this long, doubling up to the maximum. */
+  configRetryMs: 5000,
+  maxConfigRetryMs: 300_000,
+  /** Connected this long counts as recovered, so a connection that comes and goes does not notify each time. */
+  recoverMs: 30_000,
+  /** Report on a click on the status bar icon after this long at the latest. */
+  manualMs: 60_000
 }
 export type Options = typeof DEFAULTS
 
@@ -89,6 +97,8 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
   let problem: string | undefined
   /** Reconnecting after a drop. Only the status bar shows it; the panel keeps showing `connection`. */
   let reconnecting = false
+  /** The settings and tokens in memory are complete; until then nothing is reported as missing. */
+  let configRead = false
 
   const text = (key: string): string => String(cfg[key] ?? '').trim()
   // Only an explicit false sends for real
@@ -99,20 +109,25 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
   /** Reading the owner's DMs and posting under their name: off unless they turned it on and saved a matching User token. */
   const asMe = (): boolean => cfg.replyAsMe === true && !!tokens.user && !who.userProblem
   const ready = (): QueueItem[] => state.queue.filter((item) => item.kind !== 'dm' || asMe())
-  const problems = (): string[] => {
+  /** What keeps the plugin from connecting. */
+  const setupProblems = (): string[] => {
     const missing = [
       !tokens.app && TOKENS.app.label,
       !tokens.bot && TOKENS.bot.label,
       !ownerId() && !tokens.user && 'your Slack member ID (or a User token)'
     ].filter(Boolean)
     return [
-      problem,
-      who.userProblem,
       missing.length > 0 && `Missing: ${missing.join(', ')}`,
-      badOwnerId() && 'Your Slack member ID should look like U0123456789',
-      !wakeName() && 'No bot to wake. Set the bot name in Settings → Plugins; messages are kept until then'
+      badOwnerId() && 'Your Slack member ID should look like U0123456789'
     ].filter((x) => typeof x === 'string')
   }
+  const problems = (): string[] =>
+    [
+      problem,
+      ...(configRead
+        ? [who.userProblem, ...setupProblems(), !wakeName() && 'No bot to wake. Set the bot name in Settings → Plugins; messages are kept until then']
+        : [])
+    ].filter((x) => typeof x === 'string')
   const status = (): Status => {
     const user = who.userId && who.userId === who.owner ? who.userName : who.owner
     return {
@@ -127,11 +142,11 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
       replyAsMe: cfg.replyAsMe !== true ? 'off' : tokens.user ? 'on' : 'no-token'
     }
   }
-  /** Icon and colour only, no text; the first match wins. The icons differ from those Orca's own status bar items use. Orca draws tooltips on one line and refuses more than 256 characters. */
+  /** Icon and colour only, no text; the first match wins. The icons differ from those Orca's own status bar items use. Orca draws tooltips on one line. */
   const statusBar = (): { icon: 'link' | 'zap' | 'more' | 'bug' | 'pause'; tone: Tone; tooltip: string } => {
     if (connection === 'disabled') return { icon: 'pause', tone: 'neutral', tooltip: 'Slack: off' }
     const wrong = problems()
-    if (wrong.length) return { icon: 'bug', tone: 'danger', tooltip: `Slack: error. ${wrong.join('; ')}`.slice(0, 256) }
+    if (wrong.length) return { icon: 'bug', tone: 'danger', tooltip: `Slack: error. ${wrong.join('; ')}` }
     if (connection === 'connecting' || reconnecting) return { icon: 'more', tone: 'warning', tooltip: 'Slack: connecting' }
     const queued = ready().length
     const dry = dryRun() ? ' (dry run)' : ''
@@ -142,6 +157,8 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
   let shown = ''
   const updateStatusBar = (): void => {
     const next = statusBar()
+    // Orca refuses tooltips of more than 256 characters
+    if (connection !== 'disabled') next.tooltip = `${next.tooltip.slice(0, 256 - CLICK.length)}${CLICK}`
     const key = JSON.stringify(next)
     if (stopped || key === shown) return
     shown = key
@@ -155,20 +172,59 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
     updateStatusBar()
   }
   const log = (message: string): void => orca.log(message)
+  const show = (body: string): Promise<boolean> =>
+    orca.host.call('notifications.show', { title: NAME, body }).then(
+      ({ delivered }) => {
+        if (!delivered) log('Notification was not shown')
+        return delivered
+      },
+      (e) => {
+        log(`Notification failed: ${safeError(e)}`)
+        return false
+      }
+    )
   const notify = (kind: string, body: string): void => {
     if (Date.now() - (state.notified[kind] ?? 0) < o.notifyEveryMs) return
     state.notified[kind] = Date.now()
     try {
       store.save() // kept on disk so a restarting worker does not repeat it
     } catch {}
-    orca.host.call('notifications.show', { title: NAME, body }).catch((e) => log(`Notification failed: ${safeError(e)}`))
+    void show(body)
   }
-  const report = (what: string, error: unknown): void => {
+  const setFaults = (faults: string[]): void => {
+    if (stopped || faults.join() === state.faults.join()) return
+    state.faults = faults
+    try {
+      store.save()
+    } catch {}
+  }
+  /** Set from a click on the status bar icon until its result is shown. */
+  let manual: ReturnType<typeof setTimeout> | undefined
+  /** Shows the result of a click; does nothing when no click is waiting for one. */
+  const settle = (body: string): boolean => {
+    if (!manual) return false
+    clearTimeout(manual)
+    manual = undefined
+    void show(body)
+    return true
+  }
+  /** A fault that keeps messages from coming in: one notification each until it recovers, except that a click always gets its result. */
+  const raise = (kind: string, body: string): void => {
+    const known = state.faults.includes(kind)
+    if (known) return void settle(body)
+    clearTimeout(manual)
+    manual = undefined
+    setFaults([...state.faults, kind])
+    void show(body).then((shown) => {
+      if (!shown) setFaults(state.faults.filter((x) => x !== kind)) // not seen, so the next failure tries again
+    })
+  }
+  const report = (what: string, error: unknown, alert = notify): void => {
     const code = safeError(error)
     log(`${what}: ${code}`)
     if (error instanceof SlackError && error.auth) {
       problem = `${TOKENS[error.kind].label} rejected (${error.code})`
-      notify(`token:${error.kind}`, `${problem}. Check it in the plugin panel.`)
+      alert(`token:${error.kind}`, `${problem}. Check it in the plugin panel.`)
       publish()
     }
   }
@@ -281,6 +337,7 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
   type Job = { host: string; cursor?: string; page: number }
 
   async function search(job: Job, since: number): Promise<Job | undefined> {
+    const mine = who
     const r = await slack('user', 'assistant.search.context', {
       query: job.host,
       channel_types: ['im'],
@@ -290,6 +347,7 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
       sort_dir: 'desc',
       ...(job.cursor && { cursor: job.cursor })
     })
+    if (mine !== who) return // reloaded meanwhile: the owner is not known yet, and a new catch-up follows
     const messages: any[] = r.results?.messages ?? []
     const recent = messages.filter((x) => Number(x.message_ts) > since)
     for (const x of recent.reverse()) {
@@ -306,12 +364,12 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
     return cursor && recent.length === messages.length && job.page < 5 ? { ...job, cursor, page: job.page + 1 } : undefined
   }
 
-  /** The owner's messages to the app: read from the DM's history, which leaves out replies in threads. */
+  /** The owner's messages to the app: read from the DM's history, which leaves out replies in threads unless they were also sent to the DM. */
   async function ownerHistory(since: number): Promise<void> {
     if (!who.botDm) return
     const r = await slack('bot', 'conversations.history', { channel: who.botDm, oldest: String(since), limit: '100' }, true)
     for (const x of (r.messages ?? []).reverse()) {
-      if (x.user !== who.owner || x.subtype || x.bot_id) continue
+      if (x.user !== who.owner || !plain(x.subtype) || x.bot_id) continue
       accept({ kind: 'owner', channel: who.botDm, ts: x.ts, threadTs: x.thread_ts ?? x.ts, user: x.user, text: x.text ?? '' })
     }
   }
@@ -329,6 +387,7 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
         jobs.shift()
         if (next) jobs.unshift(next)
       } catch (e) {
+        if (mine !== sweep) return
         report('Catch-up failed', e)
         if (e instanceof SlackError && !e.retryable) jobs.shift()
         else wait = Math.max(o.searchGapMs, (e as SlackError).retryAfterMs ?? 0)
@@ -341,19 +400,23 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
   // ---------- Connection ----------
   let socket: SocketMode | undefined
 
+  /** What reload is doing, for the message when it fails. */
+  let step = ''
+  let recoverTimer: ReturnType<typeof setTimeout> | undefined
+
   async function reload(): Promise<void> {
-    socket?.stop()
+    clearTimeout(recoverTimer)
+    const old = socket
     socket = undefined
     sweep++
+    configRead = false
     tokens = {}
     who = {}
-    problem = undefined
     reconnecting = false
+    if (connection === 'connected') connection = 'connecting'
+    await old?.stop()
+    step = 'read the settings'
     await loadSettings()
-    for (const kind of Object.keys(TOKENS) as TokenKind[]) {
-      const value = await orca.secrets.get(TOKENS[kind].key)
-      if (value && validToken(kind, value)) tokens[kind] = value
-    }
     if (stopped) return
     const enabled = cfg.enabled === true
     const wantsAsMe = cfg.replyAsMe === true
@@ -363,11 +426,28 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
       if (wantsAsMe && !state.asMe) state.asMeFloor = Date.now()
       state.enabled = enabled
       state.asMe = wantsAsMe
+      step = 'save the state'
       store.save()
     }
-    if (!enabled || !tokens.app || !tokens.bot || badOwnerId() || !(ownerId() || tokens.user)) {
+    if (!enabled) {
+      setFaults([])
+      settle('Connect to Slack is off, so nothing was connected. Turn it on in Settings → Plugins → Bring Your Own Slack.')
+    }
+    step = 'read the saved tokens'
+    const found: typeof tokens = {}
+    for (const kind of Object.keys(TOKENS) as TokenKind[]) {
+      const value = await orca.secrets.get(TOKENS[kind].key)
+      if (value && validToken(kind, value)) found[kind] = value
+    }
+    if (stopped) return
+    tokens = found
+    problem = undefined
+    configRead = true
+    const setup = setupProblems()
+    if (!enabled || setup.length) {
       connection = enabled ? 'incomplete' : 'disabled'
       publish()
+      if (enabled) raise('setup', `Not connected to Slack. ${setup.join('; ')}. Tokens go in the plugin panel, the member ID in Settings → Plugins.`)
       if (!badOwnerId()) await identify().catch((e) => report('Could not check identity', e))
       return
     }
@@ -391,23 +471,74 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
           notify('shared', `${problem}. Stop the other client.`)
         }
         publish()
+        if (settle('Reconnected to Slack. Missed direct messages are being fetched.')) setFaults([])
+        clearTimeout(recoverTimer)
+        recoverTimer = setTimeout(() => {
+          if (!state.faults.length) return
+          setFaults([])
+          void show('Connected to Slack again. Missed direct messages are being fetched.')
+        }, o.recoverMs)
         if (gapMs > o.gapMs) void catchUp()
       },
       onLost() {
+        clearTimeout(recoverTimer)
         reconnecting = true
         updateStatusBar()
       },
       onDown(error, failures) {
+        clearTimeout(recoverTimer)
         connection = 'connecting'
         problem = `Connection failed (${safeError(error)})`
-        report(`Slack connection failed, attempt ${failures}`, error)
-        if (failures >= o.notifyAfterFailures) notify('connect', 'Cannot reach Slack; still trying. Missed direct messages are fetched after it reconnects.')
+        report(`Slack connection failed, attempt ${failures}`, error, raise)
+        // report has already raised a rejected token
+        if (!(error instanceof SlackError && error.auth) && (manual || failures >= o.notifyAfterFailures)) {
+          raise('connect', `Cannot reach Slack (${safeError(error)}); still trying. Check your network. Missed direct messages are fetched after it reconnects.`)
+        }
         publish()
       }
     })
   }
   let reloading: Promise<void> = Promise.resolve()
-  const requestReload = (): Promise<void> => (reloading = reloading.then(reload).catch((e) => report('Could not load the configuration', e)))
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let loadFailures = 0
+
+  /** Reloads; if that fails, tries again later until it works. Whether it is on and where catch-up starts stay as they were. */
+  async function tryReload(): Promise<void> {
+    clearTimeout(retryTimer)
+    retryTimer = undefined
+    if (stopped) return
+    try {
+      await reload()
+      loadFailures = 0
+    } catch (e) {
+      if (stopped) return
+      const wait = Math.min(o.maxConfigRetryMs, o.configRetryMs * 2 ** loadFailures++)
+      problem = `Could not ${step} (${safeError(e)}); retrying`
+      log(`${problem} in ${Math.round(wait / 1000)} s, attempt ${loadFailures}`)
+      retryTimer = setTimeout(() => void enqueue(), wait)
+      connection = state.enabled ? 'connecting' : 'disabled'
+      if (state.enabled || manual) {
+        raise('config', `${problem}. No Slack messages come in until this works. If it goes on, restart Orca; your tokens are still saved. Missed direct messages are fetched afterwards.`)
+      }
+      publish()
+    }
+  }
+  const enqueue = (): Promise<void> => (reloading = reloading.then(tryReload))
+  /** Reloads now instead of at the next retry. */
+  const requestReload = (): Promise<void> => {
+    clearTimeout(retryTimer)
+    loadFailures = 0
+    return enqueue()
+  }
+
+  /** The status bar icon was clicked: read everything again and reconnect. More clicks do nothing until the result is shown. */
+  function reconnect(): string {
+    if (!manual) {
+      manual = setTimeout(() => settle(`Still not connected to Slack after ${o.manualMs / 1000} seconds; still trying. Check your network, or restart Orca.`), o.manualMs)
+      void requestReload()
+    }
+    return 'Reconnecting to Slack. A notification will show the result.'
+  }
 
   // ---------- Waking the bot ----------
   const replyCommand = `node ${quote(join(o.dir, 'slack-reply.mjs'))}`
@@ -468,7 +599,7 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
 
   async function deliver(): Promise<void> {
     const waiting = ready()
-    if (!wakeName() && waiting.length) notify('bot', 'Slack messages are waiting: set the name of the bot to wake in Settings → Plugins.')
+    if (configRead && !wakeName() && waiting.length) notify('bot', 'Slack messages are waiting: set the name of the bot to wake in Settings → Plugins.')
     const item = state.queue.find((i) => i.startedAt) ?? (wakeName() ? waiting.find((i) => i.nextAt <= Date.now()) : undefined)
     if (!item) return
     const code = item.attempts ? exitCode(item) : null
@@ -524,6 +655,7 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
     if (typeof event !== 'string' || !Object.hasOwn(state.events, event)) return refuse('unknown event')
     if (typeof body !== 'string' || !body.trim()) return refuse('the text is empty')
     if (body.length > MAX_TEXT) return refuse(`the text has ${body.length} characters; the limit is ${MAX_TEXT}`)
+    await reloading // the tokens are not in memory while it runs
     await loadSettings()
     const target = state.events[event]
     if (!target || target.left <= 0) return refuse('no replies left for this event')
@@ -601,9 +733,10 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
     await requestReload()
     return status()
   })
+  orca.commands.register('reconnect', reconnect)
   orca.settings.onDidChange(({ key }) => {
-    if (['enabled', 'ownerId', 'replyAsMe'].includes(key)) return void requestReload()
     if (key === 'botName') for (const item of state.queue) item.nextAt = 0 // a corrected name is tried at once
+    if (retryTimer || ['enabled', 'ownerId', 'replyAsMe'].includes(key)) return void requestReload()
     loadSettings().then(publish, (e) => log(`Could not read settings: ${safeError(e)}`))
   })
   orca.events.on('workspace.changed', () => {}) // subscribed so that Orca starts the worker when it launches
@@ -612,7 +745,8 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
   return async () => {
     stopped = true
     clearInterval(ticker)
-    socket?.stop()
+    for (const timer of [retryTimer, recoverTimer, manual]) clearTimeout(timer)
+    void socket?.stop()
     for (const conn of sockets) conn.destroy()
     await new Promise((resolve) => server.close(resolve))
     await delivering

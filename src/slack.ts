@@ -119,12 +119,14 @@ export class SocketMode {
     void this.connect()
   }
 
-  stop(): void {
+  /** Resolves once the connections have closed, or after 3 seconds, so that a new one does not run next to them. */
+  async stop(): Promise<void> {
     this.stopped = true
     diagnostics.unsubscribe('undici:websocket:ping', this.onPing)
     clearInterval(this.watchdog)
     clearTimeout(this.retry)
     for (const conn of this.conns) conn.ws.close()
+    for (let i = 0; i < 60 && this.conns.size; i++) await new Promise((resolve) => setTimeout(resolve, 50))
   }
 
   // The standard WebSocket hides pings; Node's built-in undici reports them on a diagnostics channel

@@ -25,12 +25,14 @@ export type State = {
   queue: QueueItem[]
   events: Record<string, Registered>
   notified: Record<string, number>
+  /** Faults that were notified and have not recovered. Kept on disk so a restarting worker does not repeat them. */
+  faults: string[]
 }
 
 const DAY = 86_400_000
 
 export class Store {
-  state: State = { enabled: false, floor: 0, asMe: false, asMeFloor: 0, seen: {}, queue: [], events: {}, notified: {} }
+  state: State = { enabled: false, floor: 0, asMe: false, asMeFloor: 0, seen: {}, queue: [], events: {}, notified: {}, faults: [] }
   /** The state file was unreadable and has been kept under another name. */
   corrupt = false
   private file: string

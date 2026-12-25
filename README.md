@@ -89,6 +89,8 @@ Then:
 5. Turn on **Connect to Slack**. The panel shows Connected.
 6. Send the app a message. Dry run is on at first: the bot wakes up, but its reply is only logged. Read the log with `orca plugin logs fbbin.byo-slack`, then turn **Dry run** off.
 
+**Updating from 1.0.0:** 1.1.0 adds a command (reconnecting from the status bar icon), so Orca asks you to approve the update; 1.0.0 keeps running until you do. The permissions are the same, and your settings, tokens and waiting messages stay.
+
 ## Settings
 
 | Setting | Default | What it does |
@@ -111,6 +113,8 @@ Then:
 | Someone else messages or mentions the app | Never forwarded. Gets your auto-reply, if you wrote one |
 | Someone else messages you | Ignored, unless you turn on replying as you |
 | Messages from bots, messages with files, mentions added by an edit | Ignored |
+
+A thread reply with "Also send to" ticked is handled like any other reply.
 
 ## Replying as you
 
@@ -148,6 +152,14 @@ Without a file it reads stdin. The text is Markdown, up to 11,900 characters. Th
 | Bug, red | Something needs fixing; hover for the reason |
 | Pause | Off |
 
+Click the icon to reconnect: the plugin reads its settings and tokens again, replaces the connection and fetches missed direct messages, then shows the result in a notification. Messages it already handled are not forwarded again. While **Connect to Slack** is off, a click only tells you where to turn it on.
+
+## When something goes wrong
+
+- If Orca reports an error reading the plugin's settings or tokens, the plugin retries by itself, 5 seconds apart at first and up to 5 minutes, until it works.
+- When it cannot read them, a token or your member ID is missing, a token is rejected or Slack stays out of reach, you get one notification per problem, and one more after the connection has been back for 30 seconds.
+- You get no notification while Orca is closed, its notifications are turned off in the system, or the plugin is disabled.
+
 ## Access and security
 
 - **Full access.** Orca labels this plugin Full access: its worker is a Node.js process with your user account's rights. It asks to read workspaces and open terminals (to run `orca orchestration send` in the background), show notifications, and keep its own secrets and settings.
@@ -160,7 +172,7 @@ Without a file it reads stdin. The text is Markdown, up to 11,900 characters. Th
 ## Limits
 
 - One Slack app, one owner and one bot. Run one copy of the plugin at a time.
-- After starting, or after more than a minute offline, the plugin fetches your messages to the app from the last two days. It cannot fetch replies inside threads, mentions in channels, or, with `*`, DMs from other people.
+- After starting, or after more than a minute offline, the plugin fetches your messages to the app from the last two days. It cannot fetch replies inside threads (unless they were also sent to the conversation), mentions in channels, or, with `*`, DMs from other people.
 - A message is delivered at least once. In rare cases the bot gets it twice, with the same event id.
 - Failed deliveries are retried for as long as it takes, up to 10 minutes apart.
 - The bot is woken from a workspace on this computer, so Orca needs at least one workspace on this computer.

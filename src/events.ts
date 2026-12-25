@@ -11,7 +11,10 @@ export type Incoming = {
 
 export type Identity = { owner: string; botUser: string; botDm: string | null }
 
-/** Picks the DMs and mentions to handle. Anything else (other channel messages, own or bot messages, subtypes, no user id) is null. */
+/** An ordinary message; thread_broadcast is a thread reply that was also sent to the channel. */
+export const plain = (subtype: unknown): boolean => !subtype || subtype === 'thread_broadcast'
+
+/** Picks the DMs and mentions to handle. Anything else (other channel messages, own or bot messages, other subtypes, no user id) is null. */
 export function classify(payload: any, id: Identity): Incoming | null {
   const event = payload?.event
   if (typeof event?.channel !== 'string') return null
@@ -27,7 +30,7 @@ export function classify(payload: any, id: Identity): Incoming | null {
     if (toBot) return null
     message = event.message
   }
-  if (!message || message.subtype || message.bot_id) return null
+  if (!message || !plain(message.subtype) || message.bot_id) return null
   const { user, ts, text } = message
   if (typeof user !== 'string' || !user || typeof ts !== 'string') return null
   if (user === id.botUser || user === 'USLACKBOT') return null
