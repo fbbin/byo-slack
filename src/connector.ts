@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Tone } from 'orca'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { classify, matchLinks, parseHosts, plain, renderBody, type Identity, type Incoming } from './events'
+import { classify, matchLinks, parseHosts, plain, renderBody, renderSubject, type Identity, type Incoming } from './events'
 import { TOKENS, validToken, type Status, type TokenKind } from './protocol'
 import { callSlack, safeError, SlackError, SocketMode, type SocketTimings } from './slack'
 import { Store, type QueueItem } from './store'
@@ -621,6 +621,7 @@ export async function start(orca: OrcaWorkerApi, options: Partial<Options> = {})
     store.save() // saved before the terminal opens: if killed after this, a restart waits for the result
     try {
       writeFileSync(outboxFile(item, 'to'), wakeName(), { mode: 0o600 })
+      writeFileSync(outboxFile(item, 'subject'), renderSubject(item), { mode: 0o600 })
       writeFileSync(outboxFile(item, 'md'), renderBody(item.id, item, item.links, item.edited, replyCommand), { mode: 0o600 })
       const { terminalId } = await orca.host.call('terminal.create', {
         workspaceId: await localWorkspace(),

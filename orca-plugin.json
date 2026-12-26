@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "byo-slack",
   "name": "Bring Your Own Slack",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Connect the Slack app you already have to your Orca bots. No new app, no public webhook, and replies go back to the same thread.",
   "author": { "name": "fbbin", "url": "https://github.com/fbbin" },
   "license": "MIT",

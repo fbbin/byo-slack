@@ -135,7 +135,7 @@ Orca [自己就能](https://www.onorca.dev/docs/bots/connectors)把机器人接�
 
 ## 机器人怎么回复
 
-叫醒机器人的消息里带有事件 id 和这条命令：
+机器人收到的消息，发送者显示为 **Slack**，标题是「The owner messaged the app」「The owner mentioned the app in a channel」这类说明。正文里带有事件 id 和这条命令：
 
 ```sh
 node ~/.byo-slack/slack-reply.mjs <事件 id> <正文文件>

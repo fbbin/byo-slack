@@ -133,7 +133,7 @@ Then turn on **Handle DMs sent to me, and reply as me** and list the link domain
 
 ## How the bot replies
 
-The message that wakes the bot has an event id and this command:
+The bot sees a message from **Slack** with a subject such as "The owner messaged the app" or "The owner mentioned the app in a channel". Its text has an event id and this command:
 
 ```sh
 node ~/.byo-slack/slack-reply.mjs <event id> <text file>

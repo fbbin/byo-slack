@@ -66,6 +66,12 @@ export function matchLinks(text: string, hosts: string[]): string[] {
   return [...found]
 }
 
+/** Who did what, with none of the message text. The app has no permission to look up names, so other people appear by user id. */
+export function renderSubject(m: Pick<Incoming, 'kind' | 'user'>): string {
+  if (m.kind === 'dm') return `Someone else (${m.user}) messaged the owner`
+  return m.kind === 'mention' ? 'The owner mentioned the app in a channel' : 'The owner messaged the app'
+}
+
 /** The event id is random and unknown to the sender, so the text cannot fake the end marker. */
 export function renderBody(id: string, m: Incoming, links: string[], edited: boolean, replyCommand: string): string {
   const mine = m.kind !== 'dm'
